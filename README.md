@@ -2,7 +2,7 @@
 
 A hands-on DevOps portfolio project, built in stages: a Helm-packaged web app running on Kubernetes, growing into Terraform-provisioned AWS EKS, CI/CD with GitHub Actions and Argo CD, and an LLM-powered RAG service.
 
-> **Current status:** Stages 1 to 3 and observability are complete. Stage 4 is in progress: **ExitZero**, a troubleshooting assistant with hybrid search over 248 runbooks, an optional Claude agent with safety guardrails, and a hardened container image ([details](#troubleshooting-assistant-exitzero-stage-4)). Deploying it to the cluster is next.
+> **Current status:** Stages 1 to 3 and observability are complete. Stage 4 is live on kind: **ExitZero**, a troubleshooting assistant with hybrid search over 248 runbooks and a Claude agent with safety guardrails, built and scanned in CI, and deployed by Argo CD ([details](#troubleshooting-assistant-exitzero-stage-4)). Next: the same deployment on EKS for a one-day demo.
 
 ## Tech stack
 
@@ -11,10 +11,10 @@ A hands-on DevOps portfolio project, built in stages: a Helm-packaged web app ru
 | Containers & orchestration | Kubernetes, kind, ingress-nginx, metrics-server |
 | Packaging | Helm 3 (custom chart, values schema) |
 | Infrastructure as Code | Terraform *(Stage 2)* |
-| Cloud | AWS: VPC, EKS, S3, ECR, Bedrock *(Stages 2–4)* |
+| Cloud | AWS: VPC, EKS, S3, ECR *(Stages 2–3)* |
 | CI/CD | GitHub Actions, Argo CD *(Stage 3)* |
 | Observability | Prometheus, Grafana, Elasticsearch, Kibana, Filebeat (ECK) |
-| AI assistant | FastAPI + static web UI, hybrid retrieval (keyword + MiniLM embeddings), Claude agent with read-only tools, output safety checks *(Stage 4)* |
+| AI assistant | FastAPI + static web UI, hybrid retrieval (keyword + MiniLM embeddings), Claude agent through the Anthropic API with read-only tools, output safety checks *(Stage 4)* |
 
 ## Repository layout
 
@@ -28,9 +28,10 @@ A hands-on DevOps portfolio project, built in stages: a Helm-packaged web app ru
 │   ├── bootstrap/       # ECR repos, GitHub OIDC provider, CI IAM roles
 │   ├── network/         # Stage 2: VPC, subnets, IGW, NAT
 │   └── eks/             # Stage 2: EKS cluster, node group, IAM roles
-├── .github/workflows/   # ci (API image), helm (chart lint + push), terraform-plan (PRs)
-├── argocd/applications/ # Argo CD Application manifests (webapp dev/prod, api)
+├── .github/workflows/   # ci (API image), assistant (ExitZero tests + image), helm (chart lint + push), terraform-plan (PRs)
+├── argocd/applications/ # Argo CD Application manifests (webapp dev/prod, api, logging, assistant)
 ├── k8s/api/             # API Deployment, Service, ServiceMonitor, alert rules, dashboard
+├── k8s/assistant/       # ExitZero Deployment, Service, NetworkPolicy
 ├── monitoring/          # kube-prometheus-stack Helm values (kind)
 ├── logging/             # Elasticsearch, Kibana, Filebeat (ECK custom resources, kind)
 ├── apps/api/            # FastAPI service (/health, /metrics)
@@ -218,6 +219,7 @@ flowchart LR
 | Workflow | Triggers on | What it does |
 |---|---|---|
 | `ci` | `apps/api/**` | Builds the API image, fails on HIGH/CRITICAL CVEs (Trivy), pushes to ECR on `main` only |
+| `assistant` | `apps/assistant/**` | Runs the ExitZero tests and the retrieval eval, builds the image, fails on HIGH/CRITICAL CVEs (Trivy), pushes to ECR on `main` only |
 | `helm` | `charts/**`, `envs/**` | `helm lint --strict` and `helm template` for dev and prod; on `main`, packages the chart and pushes it to ECR as an OCI artifact |
 | `terraform-plan` | `infra/terraform/**` on PRs | `fmt -check`, `init`, `validate`, `plan -lock=false` using a read-only role |
 
@@ -457,7 +459,32 @@ docker run --rm -p 8001:8000 -e LLM_BACKEND=anthropic -e ANTHROPIC_API_KEY exitz
 
 If Docker Hub pulls reset on your connection, pull the base from `mirror.gcr.io/library/python:3.13-slim` and tag it `python:3.13.18-slim` first.
 
-**Next:** Kubernetes manifests (a Secret for the API key, a NetworkPolicy that allows egress only to the Anthropic API), an Argo CD Application, and CI for the image.
+### Deploy on kind (Argo CD)
+
+ExitZero runs in the `assistant` namespace, managed by the `assistant` Argo CD Application like the other apps. The API key Secret is created by hand from your environment and never committed; it has the same name `scripts/eks-up.ps1` uses on EKS.
+
+| Manifest | What it sets |
+|---|---|
+| `k8s/assistant/deployment.yaml` | `exitzero:local` image, agent mode on, key from the `exitzero-anthropic` Secret; non-root, read-only root filesystem, no service account token, seccomp `RuntimeDefault`; startup, readiness and liveness probes on `/health` |
+| `k8s/assistant/service.yaml` | ClusterIP on port 8000 |
+| `k8s/assistant/networkpolicy.yaml` | Ingress on 8000; egress only to cluster DNS and HTTPS on public IPs (private ranges blocked) |
+
+```powershell
+docker build -t exitzero:local apps/assistant
+kind load docker-image exitzero:local --name lab
+
+# the Secret, piped to kubectl so the key never appears on a command line or on disk
+kubectl create namespace assistant
+$b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($env:ANTHROPIC_API_KEY))
+"apiVersion: v1`nkind: Secret`nmetadata:`n  name: exitzero-anthropic`n  namespace: assistant`ndata:`n  ANTHROPIC_API_KEY: $b64`n" | kubectl apply -f -
+
+kubectl apply -f argocd/applications/assistant.yaml
+kubectl -n assistant port-forward svc/exitzero 8080:8000   # http://127.0.0.1:8080/app
+```
+
+Verified on kind: Argo shows the app `Synced` and `Healthy`, and Claude answers from inside the pod, through the NetworkPolicy. An error that is in the runbooks comes back as `claude-opus-5-5 + runbooks`; one that is not comes back as `claude-opus-5-5 · general`.
+
+**On EKS (next):** the same manifests with the ECR image that the `assistant` workflow pushes, and egress narrowed further.
 
 ## Design decisions
 
@@ -492,13 +519,18 @@ Real issues hit while building this, and how they were fixed.
 | Argo CD app stays `OutOfSync` after a failed sync, nothing retries | Auto-sync does not retry a commit whose last sync failed | Fix the cause, then trigger a sync: `kubectl -n argocd patch application <app> --type merge -p '{"operation":{"sync":{}}}'` |
 | Filebeat 9 runs but no harvester starts: `Container input is deprecated` | The `container` input type was removed in 9.x | Use `type: filestream` with a unique `id`, `prospector.scanner.symlinks: true` and the `container` parser |
 | Argo CD apps stuck on `Unknown`, API server i/o timeout | The Argo chart's NetworkPolicies are enforced by kind's CNI and block the controller | Local only: `--set global.networkPolicy.create=false`, then restart the Argo pods. Keep the policies on EKS |
+| ExitZero answers but the backend label says `hybrid`, never Claude | Agent mode is off (`LLM_BACKEND` not set), or the Claude call failed and the app fell back to runbook search | Check the `agent` log line's `outcome`: `AuthenticationError` (HTTP 401) means the key is invalid or revoked; create a new one in the Claude Console |
+| Local ExitZero exits on start: `Could not load model ... from any source` | The embedding model cache in `%TEMP%` was cleared, and the HuggingFace download kept getting connection resets | Download it once into the repo's ignored cache with `HF_HUB_DISABLE_XET=1` and `FASTEMBED_CACHE_PATH=apps/assistant/.cache/models`, then start with that path and `HF_HUB_OFFLINE=1` |
 ## Roadmap
 
 - [x] **Stage 1: Kubernetes + Helm.** Custom chart, dev/prod values, values schema, local kind deployment
 - [x] **Stage 2: Terraform on AWS.** VPC and EKS as two root modules, S3 remote state with locking, the same chart deployed and served on EKS, then destroyed to save cost
 - [x] **Stage 3: CI/CD.** API image build, Trivy scan and push to ECR via GitHub OIDC; `helm lint`/`helm template` and chart push to ECR; `terraform plan` on PRs with a read-only role; Argo CD on kind with dev and prod Applications, GitOps drift and self-heal verified
 - [x] **Observability.** Prometheus + Grafana on kind with an API ServiceMonitor, dashboard, 4 alert rules, failure drill and runbook; ELK (ECK operator, Elasticsearch, Kibana, Filebeat) for structured API logs
-- [ ] **Stage 4: AI service.** ExitZero: hybrid retrieval, eval set, Claude agent mode with guardrails, container image (done); Kubernetes manifests, Argo CD and CI for the image (next). Bedrock is wired but unused, since it is not available on this account
+- [x] **Stage 4: AI service on kind.** ExitZero, with Claude through the Anthropic API (Bedrock is not used)
   - [x] ExitZero web UI and API, 248-entry runbook knowledge base, tool detection, copyable commands
-  - [ ] Embedding retrieval, evaluation set, container image and Argo CD deployment
-  - [ ] Amazon Bedrock answers (waiting on account access)
+  - [x] Hybrid retrieval (keyword + embeddings), evaluation set, Claude agent mode with guardrails, hardened container image
+  - [x] CI for the image: tests, eval, Trivy scan, ECR push
+  - [x] Kubernetes manifests and Argo CD deployment on kind
+- [ ] **EKS demo day.** Bring up EKS with `scripts/eks-up.ps1`, deploy ExitZero from ECR through Argo CD, run a failure drill, tear everything down the same day
+- [ ] **Polish.** Cost notes, "how I'd run this in production", a short demo video
