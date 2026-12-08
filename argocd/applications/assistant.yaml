@@ -1,0 +1,20 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: assistant
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/AfzalMansuri23/eks-gitops-platform.git
+    targetRevision: main
+    path: k8s/assistant
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: assistant
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
